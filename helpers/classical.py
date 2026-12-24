@@ -6,6 +6,10 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 import math
 
+import heapq
+import time
+from scipy.optimize import Bounds, LinearConstraint, milp
+
 
 def brute_force(P: ArrayLike, tol: float = 1e-9) -> dict[str, Any]:
     """Exhaustive search with s_0 = +1 fixed (2^(N-1) configs).
@@ -231,3 +235,111 @@ def simulated_annealing(
     if return_trace:
         return s_best, C_best, n_accepted, trace
     return s_best, C_best, n_accepted
+
+
+# ---------------------------------------------------------------------------
+# NB02·S3 — Karmarkar–Karp differencing + exact MILP
+# ---------------------------------------------------------------------------
+
+def karmarkar_karp(P: ArrayLike) -> tuple[NDArray[np.int8], float]:
+    """Largest Differencing Method (Karmarkar & Karp, 1982). Returns (s, C).
+
+    Complexity: the differencing itself is O(N log N) (N-1 heap pops/pushes);
+    carrying the signed groups by dict copy adds O(N^2) bookkeeping, which is
+    negligible for N <= 55.
+    """
+    P_arr = np.asarray(P, dtype=np.float64)
+    N = len(P_arr)
+    if N < 1:
+        raise ValueError("P must contain at least 1 load.")
+
+    # max-heap ด้วย heapq (เก็บ -value), counter ใช้แก้ tie เพราะ dict เทียบกันไม่ได้
+    heap: list[tuple[float, int, dict[int, int]]] = []
+    for idx, val in enumerate(P_arr):
+        heapq.heappush(heap, (-float(val), idx, {idx: 1}))
+
+    counter = N
+    while len(heap) > 1:
+        neg_a, _, g_a = heapq.heappop(heap)
+        neg_b, _, g_b = heapq.heappop(heap)
+        a, b = -neg_a, -neg_b
+
+        # แทน (a, b) ด้วย a - b พร้อมกลับเครื่องหมายทุกตัวใน g_b
+        g_new = g_a.copy()
+        for k, v in g_b.items():
+            g_new[k] = -v
+
+        heapq.heappush(heap, (-(a - b), counter, g_new))
+        counter += 1
+
+    _, _, group = heap[0]
+    s = np.array([group[i] for i in range(N)], dtype=np.int8)
+    if s[0] == -1:
+        s = -s
+
+    D = float(s @ P_arr)
+    return s, D * D
+
+
+def milp_exact(
+    P: ArrayLike,
+    time_limit: float = 60.0,
+) -> tuple[NDArray[np.int8], float, int, float]:
+    """Exact 2-phase balancing as a MILP, solved with scipy.optimize.milp (HiGHS).
+    Returns (s, C, status, t_sec).
+
+    status (scipy.optimize.milp): 0 = proven optimal, 1 = iteration/time limit
+    (s is the best incumbent, not proven), 2 = infeasible, 3 = unbounded,
+    4 = solver error. If no solution was found, returns (empty s, nan, status, t).
+    Callers should check status != 0 instead of trusting C.
+    """
+    P_arr = np.asarray(P, dtype=np.float64)
+    N = len(P_arr)
+    if N < 1:
+        raise ValueError("P must contain at least 1 load.")
+
+    W = np.rint(P_arr * 1000.0).astype(np.float64)
+    S_W = float(W.sum())
+
+    # ตัวแปร z = [x_0, ..., x_{N-1}, t]
+    c = np.zeros(N + 1, dtype=np.float64)
+    c[N] = 1.0  # minimise t
+
+    # Linear constraints:
+    #   t >= D  =>   2 sum W_i x_i + t >=  S_W
+    #   t >= -D =>  -2 sum W_i x_i + t >= -S_W
+    A = np.zeros((2, N + 1), dtype=np.float64)
+    A[0, :N] = 2.0 * W
+    A[0, N] = 1.0
+    A[1, :N] = -2.0 * W
+    A[1, N] = 1.0
+    constraints = LinearConstraint(A, lb=np.array([S_W, -S_W]), ub=np.array([np.inf, np.inf]))
+
+    # Bounds: x_0 = 0 (symmetry), x_i in [0, 1], t >= 0 (no upper bound, see below)
+    lb = np.zeros(N + 1, dtype=np.float64)
+    ub = np.ones(N + 1, dtype=np.float64)
+    ub[0] = 0.0
+    ub[N] = np.inf  # no upper bound on t: ub = S_W gave HiGHS status 4 (solve error) on a 22-load, 30-bit hard instance
+    bounds = Bounds(lb=lb, ub=ub)
+
+    # Integrality: 1 = integer (binary x_i), 0 = continuous (t)
+    integrality = np.ones(N + 1, dtype=np.int8)
+    integrality[N] = 0
+
+    t0 = time.perf_counter()
+    res = milp(
+        c=c,
+        constraints=constraints,
+        bounds=bounds,
+        integrality=integrality,
+        options={"time_limit": time_limit, "mip_rel_gap": 0.0},
+    )
+    t_sec = time.perf_counter() - t0
+
+    if res.x is None:
+        return np.empty(0, dtype=np.int8), float("nan"), int(res.status), t_sec
+
+    x = np.rint(res.x[:N]).astype(np.int8)
+    s = (1 - 2 * x).astype(np.int8)
+    C = float((s @ P_arr) ** 2)
+    return s, C, int(res.status), t_sec

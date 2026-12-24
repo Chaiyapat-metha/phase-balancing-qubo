@@ -1,7 +1,6 @@
 __pycache__/
 .ipynb_checkpoints/
-*.pyc
-.venv/
-Claude_memory.md
-.classical_backup_*
-NB02_backup_*
+helpers/.*_backup*.py
+data/instances/_archive/*
+!data/instances/_archive/instances_v1_seed42_unfiltered.json
+results/_archive/
