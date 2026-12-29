@@ -3,4 +3,5 @@ __pycache__/
 helpers/.*_backup*.py
 data/instances/_archive/*
 !data/instances/_archive/instances_v1_seed42_unfiltered.json
-results/_archive/.DS_Store
+results/_archive/
+.DS_Store
